@@ -1,0 +1,64 @@
+name: scan
+run-name: scan ${{ inputs.request_id }}
+
+# This repo and its logs are PUBLIC. Never echo inputs, and never put ${{ inputs.* }} in
+# env: or run: (step env is printed in the log). scan.sh reads $GITHUB_EVENT_PATH instead.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target
+        required: true
+        type: string
+      mode:
+        description: mode
+        required: true
+        type: choice
+        options: [passive, full]
+        default: passive
+      request_id:
+        description: request id (public, do not put the target here)
+        required: true
+        type: string
+      chat_id:
+        description: chat id
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Fetch data
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+        run: git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data >/dev/null 2>&1
+
+      - name: Install
+        run: pipx install "bbot>=3.1,<4" >/dev/null 2>&1
+
+      - name: Scan
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          CHAOS_API_KEY: ${{ secrets.CHAOS_API_KEY }}
+        run: bash data/scripts/scan.sh
+
+      - name: Notify failure
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
+        run: |
+          [ -n "$TG_BOT_TOKEN" ] || exit 0
+          chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          rid="$(jq -r '.inputs.request_id // "?"' "$GITHUB_EVENT_PATH")"
+          curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
+            --data-urlencode "text=Scan #${rid} lỗi trên GitHub Actions. Xem tab Actions của recon-runner."

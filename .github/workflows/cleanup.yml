@@ -1,0 +1,26 @@
+name: cleanup
+
+# Removes successful scan runs. Failed runs are kept so they can be debugged.
+on:
+  workflow_run:
+    workflows: [scan]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  delete:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Delete finished runs
+        run: |
+          gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID" >/dev/null
+          gh api "repos/$REPO/actions/workflows/cleanup.yml/runs?status=completed&per_page=100" --jq '.workflow_runs[].id' |
+            while read -r id; do gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null || true; done
