@@ -61,4 +61,4 @@ jobs:
           rid="$(jq -r '.inputs.request_id // "?"' "$GITHUB_EVENT_PATH")"
           curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
-            --data-urlencode "text=Scan #${rid} lỗi trên GitHub Actions. Xem tab Actions của recon-runner."
+            --data-urlencode "text=Scan #${rid} lỗi trên GitHub Actions. Xem tab Actions của recon-bot1."
