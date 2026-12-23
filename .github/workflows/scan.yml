@@ -97,7 +97,7 @@ jobs:
         run: git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data >/dev/null 2>&1
 
       - name: Install
-        run: pipx install "bbot>=3.1,<4" >/dev/null 2>&1
+        run: pipx install "bbot==3.1.1" >/dev/null 2>&1
 
       - name: Install subfinder
         continue-on-error: true # scan.sh works without it
