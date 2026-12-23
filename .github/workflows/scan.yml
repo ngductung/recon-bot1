@@ -110,6 +110,18 @@ jobs:
           echo "$SHA256  sf.zip" | sha256sum -c --quiet
           sudo unzip -qo sf.zip subfinder -d /usr/local/bin
 
+      - name: Fetch wordlist
+        if: inputs.mode == 'full'
+        continue-on-error: true # scan.sh skips this list if it is missing
+        env:
+          COMMIT: 7b922cd6d6d2cb190030cfe719269170d3143692
+          SHA256: f0d5d80a9043ba57e82d238e170a68f5014f568d82f03b1425df6752670a47d6
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 300 -o huge.tmp "https://raw.githubusercontent.com/n0kovo/n0kovo_subdomains/${COMMIT}/n0kovo_subdomains_huge.txt"
+          echo "$SHA256  huge.tmp" | sha256sum -c --quiet
+          mv huge.tmp dns-huge.txt
+
       - name: Scan
         env:
           TARGET_INDEX: ${{ matrix.index }}
