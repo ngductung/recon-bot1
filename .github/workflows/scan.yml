@@ -34,6 +34,12 @@ on:
 
 permissions: {}
 
+# Commands wait their turn. One queue per mode, so a quick passive scan is not stuck behind
+# a full scan that takes hours.
+concurrency:
+  group: scan-${{ inputs.mode }}
+  queue: max # keep every waiting run; the default cancels all but the newest
+
 jobs:
   # Job names are public, so targets are passed around by position only.
   plan:
@@ -42,6 +48,21 @@ jobs:
     outputs:
       indexes: ${{ steps.plan.outputs.indexes }}
     steps:
+      - name: Announce start
+        continue-on-error: true
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
+        run: |
+          [ -n "$TG_BOT_TOKEN" ] || exit 0
+          chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
+          text="$(jq -r '"▶️ Đến lượt #\(.inputs.request_id), bắt đầu quét [\(.inputs.mode)]."' "$GITHUB_EVENT_PATH")"
+          curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
+            ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
+            --data-urlencode "text=$text"
+
       - id: plan
         run: |
           n="$(jq -r '.inputs.target' "$GITHUB_EVENT_PATH" | tr ',' ' ' | wc -w)"
