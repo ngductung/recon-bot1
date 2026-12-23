@@ -25,9 +25,13 @@ on:
         required: false
         type: string
         default: ""
-
       message_id:
         description: Telegram message to reply to
+        required: false
+        type: string
+        default: ""
+      status_id:
+        description: Telegram status message to update
         required: false
         type: string
         default: ""
@@ -58,7 +62,13 @@ jobs:
           chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
           msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
           text="$(jq -r '"▶️ Đến lượt #\(.inputs.request_id), bắt đầu quét [\(.inputs.mode)]."' "$GITHUB_EVENT_PATH")"
-          curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+          status="$(jq -r '.inputs.status_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
+          api="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+          # Turn the "queued" message into "started"; without one, send a new message.
+          if [ -n "$status" ] && curl -s --max-time 30 "$api/editMessageText" \
+            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" --data-urlencode "message_id=$status" \
+            --data-urlencode "text=$text" | jq -e '.ok == true' >/dev/null 2>&1; then exit 0; fi
+          curl -s -o /dev/null --max-time 30 "$api/sendMessage" \
             --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
             ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
             --data-urlencode "text=$text"
