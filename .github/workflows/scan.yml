@@ -26,6 +26,12 @@ on:
         type: string
         default: ""
 
+      message_id:
+        description: Telegram message to reply to
+        required: false
+        type: string
+        default: ""
+
 permissions: {}
 
 jobs:
@@ -115,6 +121,8 @@ jobs:
           [ -n "$TG_BOT_TOKEN" ] || exit 0
           chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
           rid="$(jq -r '.inputs.request_id // "?"' "$GITHUB_EVENT_PATH")"
+          msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
           curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
+            ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
             --data-urlencode "text=Scan #${rid} lỗi trên GitHub Actions. Xem tab Actions của recon-bot1."
