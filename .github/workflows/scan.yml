@@ -46,61 +46,140 @@ concurrency:
 
 jobs:
   # Job names are public, so targets are passed around by position only.
+  # Everything that would make hours of scanning pointless is checked here first.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      indexes: ${{ steps.plan.outputs.indexes }}
+      indexes: ${{ steps.targets.outputs.indexes }}
+      # Commit of the data repo whose scripts and wordlists every job of this run uses.
+      sha: ${{ steps.version.outputs.sha }}
+      # "Re-run failed jobs" skips this job and keeps this output, "Re-run all jobs" does
+      # not: so this is the attempt that last ran every job.
+      attempt: ${{ steps.version.outputs.attempt }}
     steps:
+      - name: Check settings
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+        run: |
+          # Written first, so that every failure below can be reported.
+          # say.sh TEXT: turns the "queued" message into TEXT; without one, sends a new message.
+          cat >"$RUNNER_TEMP/say.sh" <<'EOF'
+          chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          [[ "$chat" =~ ^-?[0-9]{1,20}$ ]] || chat="$TG_DEFAULT_CHAT_ID"
+          msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
+          status="$(jq -r '.inputs.status_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
+          api="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+          if [ -n "$status" ] && curl -s --max-time 30 "$api/editMessageText" \
+            --data-urlencode "chat_id=$chat" --data-urlencode "message_id=$status" \
+            --data-urlencode "text=$1" | jq -e '.ok == true' >/dev/null 2>&1; then exit 0; fi
+          curl -s -o /dev/null --max-time 30 "$api/sendMessage" \
+            --data-urlencode "chat_id=$chat" \
+            ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
+            --data-urlencode "text=$1"
+          EOF
+
+          for v in TG_BOT_TOKEN DATA_REPO DATA_REPO_TOKEN; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v is not set"; exit 1; }
+          done
+          chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          [[ "$chat" =~ ^-?[0-9]{1,20}$ ]] || chat="$TG_DEFAULT_CHAT_ID" # same rule as report.sh
+          [ -n "$chat" ] || { echo "::error::No chat to report to: set TG_DEFAULT_CHAT_ID"; exit 1; }
+          # Only a clear "wrong token" stops the run, not a network problem.
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 "https://api.telegram.org/bot${TG_BOT_TOKEN}/getMe" || true)"
+          case "$code" in 401 | 404) echo "::error::Telegram rejects TG_BOT_TOKEN"; exit 1 ;; esac
+
+      # All or nothing, like worker.js. The names go to Telegram only, never to this log.
+      - name: Check targets
+        id: targets
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
+        run: |
+          rid="$(jq -r '.inputs.request_id // "?"' "$GITHUB_EVENT_PATH")"
+          reject() { bash "$RUNNER_TEMP/say.sh" "❌ Scan #$rid: $1 Chưa quét gì." || true; echo "::error::$2"; exit 1; }
+          # keep the split and clean-up identical to scan.sh and report.sh
+          jq -r '.inputs.target' "$GITHUB_EVENT_PATH" | tr ',' ' ' | tr -s '[:space:]' '\n' | sed '/^$/d' \
+            | tr 'A-Z' 'a-z' | sed -E 's#^[a-z]+://##; s#/.*$##; s#^\*\.##' >"$RUNNER_TEMP/targets"
+          n="$(wc -l <"$RUNNER_TEMP/targets")"
+          [ "$n" -ge 1 ] || reject "không có domain nào." "No target"
+          [ "$n" -le 20 ] || reject "có $n domain, tối đa 20 mỗi lần." "Too many targets"
+          bad="$(awk 'length > 253 || !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]+$/ {print; next}
+                      {m = split($0, l, "."); for (i = 1; i <= m; i++) if (length(l[i]) > 63) {print; next}; if (length(l[m]) < 2) print}' "$RUNNER_TEMP/targets" | tr '\n' ' ')"
+          [ -z "$bad" ] || reject "domain không hợp lệ: ${bad:0:500}" "Invalid target"
+          echo "indexes=$(jq -cn --argjson n "$n" '[range($n)]')" >>"$GITHUB_OUTPUT"
+
+      - name: Pin scripts
+        id: version
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            sha="$(git ls-remote "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" HEAD 2>/dev/null | cut -f1)"
+            [ -z "$sha" ] || break
+            sleep $((i * 3))
+          done
+          [ -n "$sha" ] || { echo "::error::Cannot read the data repo"; exit 1; }
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >>"$GITHUB_OUTPUT"
+
       - name: Announce start
         continue-on-error: true
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
         run: |
-          [ -n "$TG_BOT_TOKEN" ] || exit 0
-          chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
-          msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
-          text="$(jq -r '"▶️ Đến lượt #\(.inputs.request_id), bắt đầu quét [\(.inputs.mode)]."' "$GITHUB_EVENT_PATH")"
-          status="$(jq -r '.inputs.status_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
-          api="https://api.telegram.org/bot${TG_BOT_TOKEN}"
-          # Turn the "queued" message into "started"; without one, send a new message.
-          if [ -n "$status" ] && curl -s --max-time 30 "$api/editMessageText" \
-            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" --data-urlencode "message_id=$status" \
-            --data-urlencode "text=$text" | jq -e '.ok == true' >/dev/null 2>&1; then exit 0; fi
-          curl -s -o /dev/null --max-time 30 "$api/sendMessage" \
-            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
-            ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
-            --data-urlencode "text=$text"
+          bash "$RUNNER_TEMP/say.sh" "$(jq -r '"▶️ Đến lượt #\(.inputs.request_id), bắt đầu quét [\(.inputs.mode)]."' "$GITHUB_EVENT_PATH")"
 
-      - id: plan
+      - name: Notify failure
+        if: ${{ failure() && steps.targets.outcome != 'failure' }}
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
         run: |
-          n="$(jq -r '.inputs.target' "$GITHUB_EVENT_PATH" | tr ',' ' ' | wc -w)"
-          [ "$n" -ge 1 ] || exit 1
-          [ "$n" -le 20 ] || n=20
-          echo "indexes=$(jq -cn --argjson n "$n" '[range($n)]')" >>"$GITHUB_OUTPUT"
+          [ -f "$RUNNER_TEMP/say.sh" ] || exit 0
+          bash "$RUNNER_TEMP/say.sh" "$(jq -r '"❌ Không bắt đầu được scan #\(.inputs.request_id). Xem tab Actions của recon-bot1."' "$GITHUB_EVENT_PATH")"
 
   scan:
     needs: plan
     name: scan ${{ matrix.index }}
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    # GitHub's own limit is 360. The setup steps may take 25 of these and the scan stops
+    # itself after SCAN_MINUTES (scan.sh); the rest is for saving the results.
+    timeout-minutes: 350
     strategy:
       fail-fast: false
+      # A free account runs 20 jobs at once. This limit counts one run only, but at most one
+      # full and one passive run are active (see concurrency), so keep the sum of the two
+      # below 20: the rest is for the short plan, report and cleanup jobs.
+      max-parallel: ${{ inputs.mode == 'full' && 10 || 8 }}
       matrix:
         index: ${{ fromJSON(needs.plan.outputs.indexes) }}
     steps:
+      # Newest results, but the scripts and wordlists of the commit chosen in plan.
       - name: Fetch data
+        timeout-minutes: 5
         env:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
-        run: git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data >/dev/null 2>&1
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          exec >/dev/null 2>&1
+          git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data
+          git -C data fetch -q --depth 1 origin "$SHA"
+          git -C data checkout -q "$SHA" -- scripts wordlists
 
       - name: Install
+        timeout-minutes: 8
         run: pipx install "bbot==3.1.1" >/dev/null 2>&1
 
       - name: Install subfinder
         continue-on-error: true # scan.sh works without it
+        timeout-minutes: 4
         env:
           VERSION: 2.17.0
           SHA256: a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
@@ -113,6 +192,7 @@ jobs:
       - name: Fetch wordlist
         if: inputs.mode == 'full'
         continue-on-error: true # scan.sh skips this list if it is missing
+        timeout-minutes: 8
         env:
           COMMIT: 7b922cd6d6d2cb190030cfe719269170d3143692
           SHA256: f0d5d80a9043ba57e82d238e170a68f5014f568d82f03b1425df6752670a47d6
@@ -138,34 +218,46 @@ jobs:
         run: bash data/scripts/scan.sh
 
   report:
-    needs: scan
-    if: ${{ !cancelled() }}
+    needs: [plan, scan]
+    # Also after failed scans, but not when plan already rejected the command.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Fetch data
+        timeout-minutes: 5
         env:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
-        run: git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data >/dev/null 2>&1
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          exec >/dev/null 2>&1
+          git clone -q --depth 1 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" data
+          git -C data fetch -q --depth 1 origin "$SHA"
+          git -C data checkout -q "$SHA" -- scripts wordlists
 
       - name: Report
+        id: report
         env:
+          FIRST_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+          SCAN_RESULT: ${{ needs.scan.result }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
         run: bash data/scripts/report.sh
 
       - name: Notify failure
-        if: failure()
+        # not failure(): that is also true when only a scan job failed, which was reported
+        if: ${{ !cancelled() && steps.report.outcome != 'success' }}
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_DEFAULT_CHAT_ID: ${{ secrets.TG_DEFAULT_CHAT_ID }}
         run: |
           [ -n "$TG_BOT_TOKEN" ] || exit 0
           chat="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          [[ "$chat" =~ ^-?[0-9]{1,20}$ ]] || chat="$TG_DEFAULT_CHAT_ID" # same rule as report.sh
           rid="$(jq -r '.inputs.request_id // "?"' "$GITHUB_EVENT_PATH")"
           msg="$(jq -r '.inputs.message_id // empty | select(test("^[0-9]+$"))' "$GITHUB_EVENT_PATH")"
           curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${chat:-$TG_DEFAULT_CHAT_ID}" \
+            --data-urlencode "chat_id=$chat" \
             ${msg:+--data-urlencode "reply_parameters={\"message_id\":$msg,\"allow_sending_without_reply\":true}"} \
             --data-urlencode "text=Scan #${rid} lỗi trên GitHub Actions. Xem tab Actions của recon-bot1."
